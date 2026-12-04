@@ -13,6 +13,10 @@ concurrency:
   group: docker-build-push-${{ github.ref }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: pwsh
+
 jobs:
   build:
     runs-on:
@@ -22,9 +26,12 @@ jobs:
       - name: Free up disk space
         if: ${{ runner.os == 'Linux' }}
         run: |
-          sudo rm -rf /usr/share/dotnet || true
-          sudo rm -rf /opt/ghc || true
-          sudo rm -rf /opt/hostedtoolcache/CodeQL || true
+          foreach ($path in @('/usr/share/dotnet', '/opt/ghc', '/opt/hostedtoolcache/CodeQL')) {
+            if (Test-Path -LiteralPath $path) {
+              sudo rm -rf -- $path
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          }
 
       - name: Check out repository
         uses: actions/checkout@v4
@@ -45,10 +52,11 @@ jobs:
           DOCKER_REGISTRY: ${{ secrets.DOCKER_REGISTRY }}
           DOCKER_NAMESPACE: ${{ secrets.DOCKER_NAMESPACE }}
         run: |
-          repo_name="${GITHUB_REPOSITORY##*/}"
-          image_name="$(printf '%s' "$repo_name" | tr '[:upper:]' '[:lower:]')"
-          echo "image=${DOCKER_REGISTRY}/${DOCKER_NAMESPACE}/${image_name}" >> "$GITHUB_OUTPUT"
-          echo "sha_tag=sha-${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          $repositoryName = ($env:GITHUB_REPOSITORY -split '/')[1].ToLowerInvariant()
+          $imageName = "$env:DOCKER_REGISTRY/$env:DOCKER_NAMESPACE/$repositoryName"
+          $shaTag = "sha-$($env:GITHUB_SHA.Substring(0, 12))"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "image=$imageName"
+          Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value "sha_tag=$shaTag"
 
       - name: Build and push pretraining environment image
         uses: docker/build-push-action@v6
