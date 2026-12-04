@@ -1,0 +1,68 @@
+name: CachyOS HRM-Text and Robin provisioning
+
+on:
+  push:
+    branches: [deploy-dev]
+    paths:
+      - "deploy/**"
+      - ".github/workflows/cachyos-deploy.yml"
+      - "models/**"
+      - "conversion/**"
+      - "evaluation/**"
+      - "config/**"
+      - "*.py"
+      - "requirements.txt"
+  pull_request:
+    branches: [deploy-dev]
+  workflow_dispatch:
+    inputs:
+      download_weights:
+        description: "Fetch HRM-Text-1B weights in CI only"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cachyos-provision-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+jobs:
+  provision:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Check out source with the pinned upstream commit in its history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build CachyOS Ansible controller image
+        run: |
+          docker build --file deploy/ci/CachyOS.Dockerfile --tag hrm-robin-cachyos:ci .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Provision and verify unchanged source inside CachyOS
+        run: |
+          $event = Get-Content -LiteralPath $env:GITHUB_EVENT_PATH -Raw | ConvertFrom-Json
+          $download = 'false'
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch' -and $event.inputs.download_weights -eq 'true') {
+            $download = 'true'
+          }
+          $workspace = $env:GITHUB_WORKSPACE
+          docker run --rm --volume "${workspace}:/workspace" --workdir /workspace --env CI=true --env "HRM_CI_DOWNLOAD_WEIGHTS=$download" hrm-robin-cachyos:ci ansible-playbook --inventory localhost, --connection local deploy/ansible/site.yml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Publish SHA-256 source attestations
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hrm-robin-source-sha256
+          path: deploy/reports/source-hashes.json
+          if-no-files-found: warn

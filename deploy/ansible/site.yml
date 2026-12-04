@@ -1,0 +1,197 @@
+---
+- name: Provision and attest HRM-Text plus unchanged upstream Robin on CachyOS
+  hosts: localhost
+  connection: local
+  gather_facts: true
+
+  vars:
+    hrm_root: "{{ (playbook_dir ~ '/../..') | realpath }}"
+    hrm_upstream_sha: "aaa948ea674fd84b7bc455c9cfb455ecfefdf914"
+    robin_upstream_sha: "4d6e81b2320800371a96661a70b4e22a4ef3124c"
+    robin_repo_url: "https://github.com/langchain-ai/open-swe.git"
+    ci_mode: "{{ lookup('ansible.builtin.env', 'CI') | default('false', true) | bool }}"
+    ci_download_weights: "{{ lookup('ansible.builtin.env', 'HRM_CI_DOWNLOAD_WEIGHTS') | default('false', true) | bool }}"
+    robin_root: "{{ lookup('ansible.builtin.env', 'ROBIN_CHECKOUT') | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/share/hrm-robin/open-swe', true) }}"
+    model_weights_path: "{{ '/tmp/hrm-text-weights' if (ci_mode | bool) else (lookup('ansible.builtin.env', 'HRM_WEIGHTS_PATH') | default(lookup('ansible.builtin.env', 'HOME') ~ '/.cache/huggingface/hub/models--sapientinc--HRM-Text-1B', true)) }}"
+    mda_sdk_path: "{{ lookup('ansible.builtin.env', 'MDA_SDK_PATH') | default('', true) }}"
+    install_robin_dependencies: "{{ lookup('ansible.builtin.env', 'ROBIN_INSTALL_DEPENDENCIES') | default('false', true) | bool }}"
+    install_hrm_dependencies: "{{ lookup('ansible.builtin.env', 'HRM_INSTALL_DEPENDENCIES') | default('false', true) | bool }}"
+    python_env: "{{ lookup('ansible.builtin.env', 'HRM_PYTHON_ENV') | default(lookup('ansible.builtin.env', 'HOME') ~ '/.local/share/hrm-robin/hrm-venv', true) }}"
+    source_attestation: "{{ hrm_root }}/deploy/reports/source-hashes.json"
+
+  tasks:
+    - name: Reject unsupported operating systems
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.os_family == 'Archlinux'
+        fail_msg: "Only CachyOS/Arch-derived systems are supported by this playbook."
+
+    - name: Install host prerequisites with pacman
+      become: true
+      community.general.pacman:
+        name:
+          - git
+          - git-lfs
+          - python
+          - uv
+          - nodejs
+          - npm
+          - pnpm
+          - ca-certificates
+        state: present
+        update_cache: true
+      when: not (ci_mode | bool)
+
+    - name: Create directory for independently checked-out Robin
+      ansible.builtin.file:
+        path: "{{ robin_root | dirname }}"
+        state: directory
+        mode: "0755"
+
+    - name: Clone upstream Robin at an immutable revision
+      ansible.builtin.git:
+        repo: "{{ robin_repo_url }}"
+        dest: "{{ robin_root }}"
+        version: "{{ robin_upstream_sha }}"
+        update: true
+        force: false
+
+    - name: Create SHA-256 attestation directory
+      ansible.builtin.file:
+        path: "{{ source_attestation | dirname }}"
+        state: directory
+        mode: "0755"
+
+    - name: Compare checked-out files byte-for-byte against upstream Git objects
+      ansible.builtin.command:
+        argv:
+          - python
+          - "{{ hrm_root }}/deploy/verify_sources.py"
+          - --hrm
+          - "{{ hrm_root }}"
+          - --hrm-revision
+          - "{{ hrm_upstream_sha }}"
+          - --robin
+          - "{{ robin_root }}"
+          - --robin-revision
+          - "{{ robin_upstream_sha }}"
+          - --output
+          - "{{ source_attestation }}"
+      changed_when: false
+
+    - name: Download model weights only when explicitly requested in Actions
+      ansible.builtin.command:
+        argv:
+          - uvx
+          - --from
+          - huggingface_hub
+          - hf
+          - download
+          - sapientinc/HRM-Text-1B
+          - --local-dir
+          - "{{ model_weights_path }}"
+      when:
+        - ci_mode | bool
+        - ci_download_weights | bool
+      changed_when: true
+
+    - name: Inspect existing local model weights without downloading
+      ansible.builtin.stat:
+        path: "{{ model_weights_path }}"
+      register: local_model_weights
+      when: not (ci_mode | bool)
+
+    - name: Require existing weights before installing local model runtime
+      ansible.builtin.assert:
+        that:
+          - local_model_weights.stat.exists
+          - local_model_weights.stat.isdir
+        fail_msg: "Set HRM_WEIGHTS_PATH to a local model directory; local deployment never downloads weights."
+      when:
+        - not (ci_mode | bool)
+        - install_hrm_dependencies | bool
+
+    - name: Create isolated model environment
+      ansible.builtin.command:
+        argv: [uv, venv, --python, "3.14", "{{ python_env }}"]
+        creates: "{{ python_env }}/pyvenv.cfg"
+      when: install_hrm_dependencies | bool
+
+    - name: Install Hugging Face model-loading runtime without changing HRM-Text
+      ansible.builtin.command:
+        argv:
+          - uv
+          - pip
+          - install
+          - --python
+          - "{{ python_env }}/bin/python"
+          - torch
+          - transformers
+          - accelerate
+          - safetensors
+      changed_when: false
+      when: install_hrm_dependencies | bool
+
+    - name: Inspect externally supplied Managed Deep Agents SDK
+      ansible.builtin.stat:
+        path: "{{ mda_sdk_path }}"
+      register: mda_sdk
+      when: install_robin_dependencies | bool
+
+    - name: Refuse to install Robin without its external SDK
+      ansible.builtin.assert:
+        that:
+          - mda_sdk_path | length > 0
+          - mda_sdk.stat.isdir
+          - mda_sdk.stat.exists
+        fail_msg: "Current upstream Robin requires a separate langchainplus sdks/managed-deepagents checkout; set MDA_SDK_PATH. No upstream files will be edited."
+      when: install_robin_dependencies | bool
+
+    - name: Create Robin SDK sibling directory
+      ansible.builtin.file:
+        path: "{{ robin_root | dirname }}/sdks"
+        state: directory
+        mode: "0755"
+      when: install_robin_dependencies | bool
+
+    - name: Connect external SDK using a sibling symlink (no Robin source edits)
+      ansible.builtin.file:
+        src: "{{ mda_sdk_path }}"
+        dest: "{{ robin_root | dirname }}/sdks/managed-deepagents"
+        state: link
+      when: install_robin_dependencies | bool
+
+    - name: Install unchanged Robin Python dependencies
+      ansible.builtin.command:
+        argv:
+          - uv
+          - sync
+          - --project
+          - "{{ robin_root }}"
+          - --locked
+          - --extra
+          - dev
+      changed_when: false
+      when: install_robin_dependencies | bool
+
+    - name: Reattest code following optional dependency installation
+      ansible.builtin.command:
+        argv:
+          - python
+          - "{{ hrm_root }}/deploy/verify_sources.py"
+          - --hrm
+          - "{{ hrm_root }}"
+          - --hrm-revision
+          - "{{ hrm_upstream_sha }}"
+          - --robin
+          - "{{ robin_root }}"
+          - --robin-revision
+          - "{{ robin_upstream_sha }}"
+          - --output
+          - "{{ source_attestation }}"
+      changed_when: false
+      when: (install_hrm_dependencies | bool) or (install_robin_dependencies | bool)
+
+    - name: State the scope of successful provisioning
+      ansible.builtin.debug:
+        msg: "CachyOS dependencies, upstream Robin checkout and source attestation prepared. Robin runtime still requires Managed Deep Agents, LangSmith Gateway, PostgreSQL, Slack/GitHub credentials and an accessible model endpoint."
