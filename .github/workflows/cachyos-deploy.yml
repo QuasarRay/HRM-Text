@@ -5,7 +5,7 @@ on:
     branches: [deploy-dev]
     paths:
       - "deploy/**"
-      - ".github/workflows/cachyos-deploy.yml"
+      - ".github/workflows/**"
       - "models/**"
       - "conversion/**"
       - "evaluation/**"
